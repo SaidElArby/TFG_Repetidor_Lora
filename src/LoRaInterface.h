@@ -1,5 +1,7 @@
 #pragma once
 
+#include "config.h"
+
 #include <microReticulum/Bytes.h>
 #include <microReticulum/Interface.h>
 #include <microReticulum/Type.h>
@@ -45,9 +47,9 @@ public:
   static constexpr uint8_t HEADER_SPLIT = 0x08;    // bit 3: split-packet flag
   static constexpr uint8_t HEADER_SEQ_MASK = 0x07; // bits 2:0: sequence number
   static constexpr uint8_t SEQ_UNSET = 0xFF;   // sentinel: no split in progress
-  static constexpr int LORA_MAX_PAYLOAD = 254; // 255 - 1 header byte
+  static constexpr int LORA_MAX_PAYLOAD = CFG_LORA_MAX_PAYLOAD; // 255 - 1 header byte
   static constexpr uint32_t SPLIT_RX_TIMEOUT_MS =
-      2000; // timeout for 2nd split fragment
+      CFG_LORA_SPLIT_RX_TIMEOUT_MS; // timeout for 2nd split fragment
 
 private:
   // uint8_t buffer[Type::Reticulum::MTU] = {0};
@@ -61,12 +63,12 @@ private:
   float _last_snr = 0.0f;
   bool _has_signal_stats = false;
 
-  // Radio parameters (RadioLib units: MHz, kHz)
-  const float frequency = 868.0; // MHz (Europa / España)
-  const float bandwidth = 125.0; // kHz
-  const int spreading = 8;
-  const int coding = 5;
-  const int power = 14; // dBm (Límite legal Europa para 868MHz)
+  // Radio parameters (RadioLib units: MHz, kHz; centralizados en include/config.h)
+  const float frequency = CFG_LORA_FREQ_MHZ; // MHz (Europa / España)
+  const float bandwidth = CFG_LORA_BW_KHZ;   // kHz
+  const int spreading = CFG_LORA_SF;
+  const int coding = CFG_LORA_CR;
+  const int power = CFG_LORA_TX_POWER_DBM; // dBm (Límite legal Europa 868MHz)
 
 #ifdef ARDUINO
   Module *_module = nullptr;

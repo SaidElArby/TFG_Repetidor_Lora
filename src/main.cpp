@@ -1,5 +1,7 @@
 #include "LoRaInterface.h"
+#include "config.h"
 #include "display_ui.h"
+#include "services.h"
 #include <Arduino.h>
 #include <Preferences.h>
 #include <cctype>
@@ -12,34 +14,34 @@
 #include <vector>
 
 // ---------------------------------------------------------------------------
-// Configuración de telemetría de batería 18650 (Heltec WiFi LoRa 32 V4)
+// Constantes centralizadas desde include/config.h
 // ---------------------------------------------------------------------------
-static constexpr int BAT_ADC_PIN = 1;       // GPIO 1 (ADC1_CH0)
-static constexpr int BAT_ADC_CTRL_PIN = 37; // GPIO 37 (ADC_Ctrl, HIGH en V4)
-static constexpr int BAT_ADC_SAMPLES = 8;
-static constexpr uint32_t BAT_ADC_SETTLE_US = 2000;
-static constexpr uint32_t BAT_ADC_SAMPLE_US = 250;
-static constexpr float BAT_DIVIDER_FACTOR = 4.9f; // Divisor 390k + 100k / 100k
-static constexpr float BAT_MIN_V = 3.0f;
-static constexpr float BAT_MAX_V = 4.2f;
+static constexpr int BAT_ADC_PIN = CFG_BAT_ADC_PIN;
+static constexpr int BAT_ADC_CTRL_PIN = CFG_BAT_ADC_CTRL_PIN;
+static constexpr int BAT_ADC_SAMPLES = CFG_BAT_ADC_SAMPLES;
+static constexpr uint32_t BAT_ADC_SETTLE_US = CFG_BAT_ADC_SETTLE_US;
+static constexpr uint32_t BAT_ADC_SAMPLE_US = CFG_BAT_ADC_SAMPLE_US;
+static constexpr float BAT_DIVIDER_FACTOR = CFG_BAT_DIVIDER_FACTOR;
+static constexpr float BAT_MIN_V = CFG_BAT_MIN_V;
+static constexpr float BAT_MAX_V = CFG_BAT_MAX_V;
 
-// ---------------------------------------------------------------------------
-// Tiempos y constantes del protocolo
-// ---------------------------------------------------------------------------
-static constexpr uint32_t SERVICE_REPLY_DELAY_MS = 600;
-static constexpr uint32_t AUTO_ANNOUNCE_INTERVAL_MS = 60000;
-static constexpr uint32_t PEER_PRUNE_INTERVAL_MS = 30000;
-static constexpr uint32_t PEER_EXPIRE_MS = 900000; // 15 minutos
-static constexpr uint32_t UI_TELEMETRY_SYNC_MS = 1000;
-static constexpr size_t MAX_KNOWN_PEERS = 16;
-static constexpr size_t MAX_PENDING_REPLIES = 4;
-static constexpr size_t MAX_SERIAL_LINE = 380;
+static constexpr uint32_t SERVICE_REPLY_DELAY_MS = CFG_SERVICE_REPLY_DELAY_MS;
+static constexpr uint32_t SERVICE_REPLY_SPACING_MS =
+    CFG_SERVICE_REPLY_SPACING_MS;
+static constexpr uint32_t AUTO_ANNOUNCE_INTERVAL_MS =
+    CFG_AUTO_ANNOUNCE_INTERVAL_MS;
+static constexpr uint32_t PEER_PRUNE_INTERVAL_MS = CFG_PEER_PRUNE_INTERVAL_MS;
+static constexpr uint32_t PEER_EXPIRE_MS = CFG_PEER_EXPIRE_MS;
+static constexpr uint32_t UI_TELEMETRY_SYNC_MS = CFG_UI_TELEMETRY_SYNC_MS;
+static constexpr size_t MAX_KNOWN_PEERS = CFG_MAX_KNOWN_PEERS;
+static constexpr size_t MAX_PENDING_REPLIES = CFG_MAX_PENDING_REPLIES;
+static constexpr size_t MAX_SERIAL_LINE = CFG_MAX_SERIAL_LINE;
 
-static constexpr const char *NVS_NAMESPACE = "rns_tfg";
-static constexpr const char *NVS_PRV_KEY = "prv_key";
+static constexpr const char *NVS_NAMESPACE = CFG_NVS_IDENTITY_NS;
+static constexpr const char *NVS_PRV_KEY = CFG_NVS_IDENTITY_KEY;
 
 #ifndef LED_BUILTIN
-#define LED_BUILTIN 35
+#define LED_BUILTIN CFG_LED_PIN
 #endif
 
 struct KnownPeer {
@@ -54,6 +56,7 @@ struct PendingReply {
   std::string text;
   RNS::Bytes dest_hash;
   uint32_t ready_at_ms = 0;
+  uint32_t mailbox_msg_id = 0;
 };
 
 struct BatteryTelemetry {
@@ -110,7 +113,15 @@ static std::string format_one_decimal(float value) {
   return std::string(buf);
 }
 
-static bool parse_hex_hash_32(const std::string &hex, RNS::Bytes &out_hash) {
+static std::string to_lower_ascii(std::string s) {
+  for (size_t i = 0; i < s.size(); ++i) {
+    s[i] = static_cast<char>(
+        std::tolower(static_cast<unsigned char>(s[i])));
+  }
+  return s;
+}
+
+static bool is_hex_hash_32(const std::string &hex) {
   if (hex.size() != 32) {
     return false;
   }
@@ -119,9 +130,27 @@ static bool parse_hex_hash_32(const std::string &hex, RNS::Bytes &out_hash) {
       return false;
     }
   }
-  out_hash.clear();
-  out_hash.assignHex(hex.c_str());
-  return out_hash.size() == RNS::Type::Reticulum::DESTINATION_LENGTH;
+  return true;
+}
+
+static bool parse_hex_bytes(const std::string &hex, size_t expected_bytes,
+                            RNS::Bytes &out_bytes) {
+  if (hex.size() != expected_bytes * 2) {
+    return false;
+  }
+  for (size_t i = 0; i < hex.size(); ++i) {
+    if (!std::isxdigit(static_cast<unsigned char>(hex[i]))) {
+      return false;
+    }
+  }
+  out_bytes.clear();
+  out_bytes.assignHex(hex.c_str());
+  return out_bytes.size() == expected_bytes;
+}
+
+static bool parse_hex_hash_32(const std::string &hex, RNS::Bytes &out_hash) {
+  return parse_hex_bytes(hex, RNS::Type::Reticulum::DESTINATION_LENGTH,
+                         out_hash);
 }
 
 static BatteryTelemetry read_battery_telemetry() {
@@ -259,6 +288,11 @@ static RNS::Identity load_or_create_identity() {
   return created;
 }
 
+static void queue_service_reply(const std::string &cmd,
+                                const std::string &reply_text,
+                                const RNS::Bytes &dest_hash,
+                                uint32_t mailbox_msg_id = 0);
+
 class PeerAnnounceHandler : public RNS::AnnounceHandler {
 public:
   PeerAnnounceHandler(const char *aspect_filter = nullptr)
@@ -328,6 +362,32 @@ public:
                   static_cast<unsigned>(known_peers.size()));
     Serial.println("-----------------------------------------");
 
+    // Hook del buzón diferido (entrega garantizada: marcar in_flight, borrar
+    // solo tras recibir Proof criptográfico)
+    std::string peer_hex = destination_hash.toHex();
+    MailboxRecord delivered[SVC_MAX_MAILBOX];
+    size_t delivered_count = services_take_mailbox_for_dest(
+        peer_hex.c_str(), millis(), delivered, SVC_MAX_MAILBOX);
+    if (delivered_count > 0) {
+      Serial.printf("[BUZON] %u mensaje(s) pendiente(s) para %s; encolando "
+                    "(en espera de Proof).\n",
+                    static_cast<unsigned>(delivered_count), peer_hex.c_str());
+      for (size_t i = 0; i < delivered_count; ++i) {
+        char short_from[SVC_SHORT_HASH_LEN + 1];
+        if (delivered[i].from_hash[0] != '\0') {
+          std::snprintf(short_from, sizeof(short_from), "%.8s",
+                        delivered[i].from_hash);
+        } else {
+          std::snprintf(short_from, sizeof(short_from), "????????");
+        }
+        char msg_buf[SVC_MAIL_TEXT_MAX_LEN + 32];
+        std::snprintf(msg_buf, sizeof(msg_buf), "BUZON [%s]: %s", short_from,
+                      delivered[i].text);
+        queue_service_reply("BUZON", msg_buf, destination_hash,
+                            delivered[i].msg_id);
+      }
+    }
+
     ++rx_packet_count;
     current_radio_state = "RX";
     sync_display_telemetry(false);
@@ -340,7 +400,8 @@ static RNS::HAnnounceHandler announce_handler(new PeerAnnounceHandler());
 static bool send_message_to_dest(const std::string &text,
                                  const RNS::Bytes &target_dest_hash,
                                  bool is_service_reply = false,
-                                 const std::string &srv_cmd_tag = "") {
+                                 const std::string &srv_cmd_tag = "",
+                                 uint32_t mailbox_msg_id = 0) {
   RNS::Bytes dest_hash = target_dest_hash;
   RNS::Identity target_identity({RNS::Type::NONE});
 
@@ -365,6 +426,9 @@ static bool send_message_to_dest(const std::string &text,
   }
 
   if (!dest_hash || !target_identity) {
+    if (mailbox_msg_id != 0) {
+      services_mailbox_release(mailbox_msg_id);
+    }
     if (is_service_reply) {
       Serial.println("[SRV] Sin vecino valido en cache para enviar respuesta.");
     } else {
@@ -385,19 +449,29 @@ static bool send_message_to_dest(const std::string &text,
     if (packet.sent()) {
       ++tx_packet_count;
       if (receipt) {
-        receipt.set_delivery_handler([](const RNS::PacketReceipt &r) {
-          (void)r;
-          current_radio_state = "OK";
-          Serial.println("[ACK/PROOF] Paquete entregado y verificado "
-                         "criptograficamente por el receptor.");
-          sync_display_telemetry(false);
-        });
-        receipt.set_timeout_handler([](const RNS::PacketReceipt &r) {
-          (void)r;
-          current_radio_state = "OK";
-          Serial.println("[TIMEOUT] No se recibio Proof del receptor.");
-          sync_display_telemetry(false);
-        });
+        receipt.set_delivery_handler(
+            [mailbox_msg_id](const RNS::PacketReceipt &r) {
+              (void)r;
+              current_radio_state = "OK";
+              Serial.println("[ACK/PROOF] Paquete entregado y verificado "
+                             "criptograficamente por el receptor.");
+              if (mailbox_msg_id != 0) {
+                services_mailbox_ack(mailbox_msg_id);
+              }
+              sync_display_telemetry(false);
+            });
+        receipt.set_timeout_handler(
+            [mailbox_msg_id](const RNS::PacketReceipt &r) {
+              (void)r;
+              current_radio_state = "OK";
+              Serial.println("[TIMEOUT] No se recibio Proof del receptor.");
+              if (mailbox_msg_id != 0) {
+                services_mailbox_release(mailbox_msg_id);
+              }
+              sync_display_telemetry(false);
+            });
+      } else if (mailbox_msg_id != 0) {
+        services_mailbox_release(mailbox_msg_id);
       }
 
       if (is_service_reply) {
@@ -420,6 +494,9 @@ static bool send_message_to_dest(const std::string &text,
     }
 
     current_radio_state = "OK";
+    if (mailbox_msg_id != 0) {
+      services_mailbox_release(mailbox_msg_id);
+    }
     if (is_service_reply) {
       Serial.println("[SRV] Error al transmitir la respuesta por LoRa.");
     } else {
@@ -427,6 +504,9 @@ static bool send_message_to_dest(const std::string &text,
     }
   } catch (const std::exception &e) {
     current_radio_state = "OK";
+    if (mailbox_msg_id != 0) {
+      services_mailbox_release(mailbox_msg_id);
+    }
     Serial.printf("[TX] Excepcion al enviar: %s\n", e.what());
   }
   return false;
@@ -434,15 +514,29 @@ static bool send_message_to_dest(const std::string &text,
 
 static void queue_service_reply(const std::string &cmd,
                                 const std::string &reply_text,
-                                const RNS::Bytes &dest_hash) {
+                                const RNS::Bytes &dest_hash,
+                                uint32_t mailbox_msg_id) {
   if (pending_replies.size() >= MAX_PENDING_REPLIES) {
+    if (pending_replies.front().mailbox_msg_id != 0) {
+      services_mailbox_release(pending_replies.front().mailbox_msg_id);
+    }
     pending_replies.pop_front();
+  }
+  uint32_t now = millis();
+  uint32_t ready_at = now + SERVICE_REPLY_DELAY_MS;
+  if (!pending_replies.empty()) {
+    uint32_t staggered =
+        pending_replies.back().ready_at_ms + SERVICE_REPLY_SPACING_MS;
+    if (static_cast<int32_t>(staggered - ready_at) > 0) {
+      ready_at = staggered;
+    }
   }
   PendingReply item;
   item.cmd = cmd;
   item.text = reply_text;
   item.dest_hash = dest_hash;
-  item.ready_at_ms = millis() + SERVICE_REPLY_DELAY_MS;
+  item.ready_at_ms = ready_at;
+  item.mailbox_msg_id = mailbox_msg_id;
   pending_replies.push_back(item);
 }
 
@@ -454,8 +548,20 @@ static void process_pending_replies() {
   if (static_cast<int32_t>(millis() - front.ready_at_ms) >= 0) {
     PendingReply item = front;
     pending_replies.pop_front();
-    send_message_to_dest(item.text, item.dest_hash, true, item.cmd);
+    send_message_to_dest(item.text, item.dest_hash, true, item.cmd,
+                         item.mailbox_msg_id);
   }
+}
+
+static RNS::Identity resolve_peer_identity(const RNS::Bytes &dest_hash) {
+  if (!dest_hash) {
+    return RNS::Identity({RNS::Type::NONE});
+  }
+  KnownPeer *peer = find_peer_by_dest(dest_hash);
+  if (peer != nullptr && peer->identity) {
+    return peer->identity;
+  }
+  return RNS::Identity::recall(dest_hash);
 }
 
 static void on_packet_received(const RNS::Bytes &data,
@@ -488,21 +594,134 @@ static void on_packet_received(const RNS::Bytes &data,
   Serial.println("=========================================");
 
   if (trimmed.rfind("CMD:", 0) != 0) {
-    last_service_label = "RX: TEXTO";
-    sync_display_telemetry(false);
-    display_ui_show_event("RX: MENSAJE");
+    if (trimmed.rfind("ALERTA:", 0) == 0) {
+      last_service_label = "RX: ALERTA";
+      sync_display_telemetry(false);
+      display_ui_show_event("ALERTA RECIBIDA");
+    } else if (trimmed.rfind("RESOLVE OK | ", 0) == 0) {
+      // Política TOFU automática sobre RESOLVE OK | <alias> -> <hash_32hex> ...
+      std::string payload = trimmed.substr(13);
+      size_t arrow = payload.find(" -> ");
+      if (arrow != std::string::npos) {
+        std::string lhs = trim_copy(payload.substr(0, arrow));
+        std::string after_arrow = payload.substr(arrow + 4);
+        size_t pipe_pos = after_arrow.find(" | ");
+        std::string rhs = trim_copy((pipe_pos != std::string::npos)
+                                        ? after_arrow.substr(0, pipe_pos)
+                                        : after_arrow);
+        if (!is_hex_hash_32(lhs) && is_hex_hash_32(rhs)) {
+          char prev_hash[SVC_HASH_HEX_LEN + 1];
+          TofuResult tr = services_tofu_check_and_save(
+              lhs.c_str(), rhs.c_str(), prev_hash, sizeof(prev_hash));
+          if (tr == TOFU_SAVED) {
+            Serial.printf("[TOFU] Contacto guardado: %s -> %.8s\n",
+                          lhs.c_str(), rhs.c_str());
+            last_service_label = "TOFU: GUARDADO";
+            sync_display_telemetry(false);
+            display_ui_show_event("RX: RESOLVE OK");
+          } else if (tr == TOFU_CONFLICT) {
+            Serial.printf("[TOFU ALERTA] El alias '%s' cambio de hash! "
+                          "(Guardado: %.8s vs Recibido: %.8s)\n",
+                          lhs.c_str(), prev_hash, rhs.c_str());
+            last_service_label = "TOFU ALERTA!";
+            sync_display_telemetry(false);
+            char tofu_evt[40];
+            std::snprintf(tofu_evt, sizeof(tofu_evt), "TOFU ALERTA: %s",
+                          lhs.c_str());
+            display_ui_show_event(tofu_evt);
+          } else if (tr == TOFU_TABLE_FULL) {
+            Serial.printf("[TOFU] Agenda llena (%u/%u); no se guardo '%s'.\n",
+                          static_cast<unsigned>(SVC_MAX_CONTACTS),
+                          static_cast<unsigned>(SVC_MAX_CONTACTS), lhs.c_str());
+            last_service_label = "RX: RESOLVE OK";
+            sync_display_telemetry(false);
+            display_ui_show_event("RX: RESOLVE OK");
+          } else {
+            last_service_label = "RX: RESOLVE OK";
+            sync_display_telemetry(false);
+            display_ui_show_event("RX: RESOLVE OK");
+          }
+        } else {
+          last_service_label = "RX: RESOLVE OK";
+          sync_display_telemetry(false);
+          display_ui_show_event("RX: RESOLVE OK");
+        }
+      } else {
+        last_service_label = "RX: RESOLVE OK";
+        sync_display_telemetry(false);
+        display_ui_show_event("RX: RESOLVE OK");
+      }
+    } else {
+      last_service_label = "RX: TEXTO";
+      sync_display_telemetry(false);
+      display_ui_show_event("RX: MENSAJE");
+    }
     current_radio_state = "OK";
     return;
   }
 
-  // Formato soportado: CMD:<COMANDO> o CMD:<COMANDO>:<HASH_EMISOR_32HEX>
+  // Formatos soportados:
+  //   CMD:<PING|INFO|HASH|HEALTH>[:<hash_remitente>]
+  //   CMD:REG:<alias>:<sender_dest_hash_32hex>:<sig_128hex>
+  //   CMD:<RESOLVE|PUB|GET>:<arg>[:<hash_remitente>]
+  //   CMD:DROP:<destino_o_alias>:<texto>[:<hash_remitente>]
+  //   CMD:ALERT:<all|dest1,dest2,...>:<texto>[:<hash_remitente>]
   std::string body = trimmed.substr(4);
   std::string cmd_name = body;
+  std::string rest;
+  size_t first_colon = body.find(':');
+  if (first_colon != std::string::npos) {
+    cmd_name = body.substr(0, first_colon);
+    rest = body.substr(first_colon + 1);
+  }
+
+  std::string arg_str;
   std::string sender_hex;
-  size_t colon_pos = body.find(':');
-  if (colon_pos != std::string::npos) {
-    cmd_name = body.substr(0, colon_pos);
-    sender_hex = trim_copy(body.substr(colon_pos + 1));
+  std::string reg_sig_hex;
+  if (cmd_name == "PING" || cmd_name == "INFO" || cmd_name == "HASH" ||
+      cmd_name == "HEALTH") {
+    sender_hex = trim_copy(rest);
+  } else if (cmd_name == "REG") {
+    size_t c1 = rest.find(':');
+    size_t c2 = (c1 != std::string::npos) ? rest.find(':', c1 + 1)
+                                          : std::string::npos;
+    if (c1 != std::string::npos && c2 != std::string::npos) {
+      arg_str = trim_copy(rest.substr(0, c1));
+      sender_hex = trim_copy(rest.substr(c1 + 1, c2 - c1 - 1));
+      reg_sig_hex = trim_copy(rest.substr(c2 + 1));
+    } else if (c1 != std::string::npos) {
+      arg_str = trim_copy(rest.substr(0, c1));
+      sender_hex = trim_copy(rest.substr(c1 + 1));
+    } else {
+      arg_str = trim_copy(rest);
+    }
+  } else if (cmd_name == "DROP") {
+    size_t arg_first = rest.find(':');
+    size_t arg_last = rest.rfind(':');
+    if (arg_first != std::string::npos && arg_last > arg_first) {
+      std::string tail = trim_copy(rest.substr(arg_last + 1));
+      if (is_hex_hash_32(tail)) {
+        sender_hex = tail;
+        arg_str = trim_copy(rest.substr(0, arg_last));
+      } else {
+        arg_str = trim_copy(rest);
+      }
+    } else {
+      arg_str = trim_copy(rest);
+    }
+  } else {
+    size_t last_colon = rest.rfind(':');
+    if (last_colon != std::string::npos) {
+      std::string tail = trim_copy(rest.substr(last_colon + 1));
+      if (is_hex_hash_32(tail)) {
+        sender_hex = tail;
+        arg_str = trim_copy(rest.substr(0, last_colon));
+      } else {
+        arg_str = trim_copy(rest);
+      }
+    } else {
+      arg_str = trim_copy(rest);
+    }
   }
 
   std::string full_cmd = "CMD:" + cmd_name;
@@ -554,9 +773,22 @@ static void on_packet_received(const RNS::Bytes &data,
     }
   }
 
-  unsigned long uptime_s = millis() / 1000UL;
+  uint32_t now_ms = millis();
+  unsigned long uptime_s = now_ms / 1000UL;
   std::string rssi_str = format_one_decimal(rssi);
   std::string snr_str = format_one_decimal(snr);
+  std::string resolved_sender_hex = to_lower_ascii(reply_dest.toHex());
+
+  // Protección anti-spam (ETSI 868 MHz): descartar silenciosamente si supera
+  // el máximo de comandos por minuto para este remitente
+  if (!services_rate_limit_allow(resolved_sender_hex.c_str(), now_ms)) {
+    Serial.printf("[SRV/RATE] Limite excedido para %.8s (%s descartado)\n",
+                  resolved_sender_hex.c_str(), full_cmd.c_str());
+    last_service_label = "SRV: RATE LIM";
+    sync_display_telemetry(false);
+    current_radio_state = "OK";
+    return;
+  }
 
   if (cmd_name == "PING") {
     char reply[160];
@@ -581,6 +813,192 @@ static void on_packet_received(const RNS::Bytes &data,
     std::string reply = "ID: " + id_hash + " | DEST: " + dst_hash;
     last_service_label = "CMD:HASH -> WAIT";
     queue_service_reply(full_cmd, reply, reply_dest);
+  } else if (cmd_name == "HEALTH") {
+    BatteryTelemetry bat = read_battery_telemetry();
+    latest_battery = bat;
+    unsigned long up_h = uptime_s / 3600UL;
+    unsigned long up_m = (uptime_s % 3600UL) / 60UL;
+    unsigned long heap_kb = ESP.getFreeHeap() / 1024UL;
+    ServicesCounts sc = services_get_counts(now_ms);
+    char reply[SVC_REPLY_MAX_LEN];
+    std::snprintf(reply, sizeof(reply),
+                  "HEALTH OK | Bat:%.2fV (%d%%) | Up:%luh%lum | Heap:%luKB | "
+                  "Peers:%u | Svc:A%u/%u,T%u/%u,M%u/%u",
+                  bat.voltage, bat.percentage, up_h, up_m, heap_kb,
+                  static_cast<unsigned>(known_peers.size()),
+                  static_cast<unsigned>(sc.aliases),
+                  static_cast<unsigned>(SVC_MAX_ALIASES),
+                  static_cast<unsigned>(sc.telemetry),
+                  static_cast<unsigned>(SVC_MAX_TELEMETRY),
+                  static_cast<unsigned>(sc.mailbox),
+                  static_cast<unsigned>(SVC_MAX_MAILBOX));
+    last_service_label = "CMD:HEALTH -> WAIT";
+    queue_service_reply(full_cmd, reply, reply_dest);
+  } else if (cmd_name == "REG") {
+    // Verificación criptográfica Ed25519 anti-suplantación
+    RNS::Bytes sig_bytes;
+    constexpr size_t sig_len_bytes = RNS::Type::Identity::SIGLENGTH / 8;
+    char norm_alias[SVC_ALIAS_MAX_LEN + 1];
+    bool sig_valid = false;
+
+    if (!reg_sig_hex.empty() &&
+        parse_hex_bytes(reg_sig_hex, sig_len_bytes, sig_bytes) &&
+        services_normalize_alias(arg_str.c_str(), norm_alias,
+                                 sizeof(norm_alias))) {
+      RNS::Identity sender_id = resolve_peer_identity(reply_dest);
+      if (sender_id) {
+        std::string canonical =
+            "REG:" + std::string(norm_alias) + ":" + resolved_sender_hex;
+        try {
+          sig_valid = sender_id.validate(sig_bytes, RNS::Bytes(canonical));
+        } catch (const std::exception &e) {
+          Serial.printf("[SRV/SEC] Excepcion validando firma REG: %s\n",
+                        e.what());
+          sig_valid = false;
+        }
+      }
+    }
+
+    if (!sig_valid) {
+      Serial.printf("[SRV/SEC] Firma Ed25519 invalida o ausente en CMD:REG "
+                    "para '%s' de %s\n",
+                    arg_str.c_str(), resolved_sender_hex.c_str());
+      last_service_label = "CMD:REG -> NO SIG";
+      queue_service_reply(full_cmd, "REG ERR | Firma invalida", reply_dest);
+    } else {
+      Serial.printf("[SRV/SEC] Firma Ed25519 verificada para CMD:REG (%s)\n",
+                    norm_alias);
+      char reply[SVC_REPLY_MAX_LEN];
+      services_handle_reg(norm_alias, resolved_sender_hex.c_str(), now_ms,
+                          reply, sizeof(reply));
+      last_service_label = "CMD:REG -> WAIT";
+      queue_service_reply(full_cmd, reply, reply_dest);
+    }
+  } else if (cmd_name == "RESOLVE") {
+    char reply[SVC_REPLY_MAX_LEN];
+    services_handle_resolve(arg_str.c_str(), now_ms, reply, sizeof(reply));
+    last_service_label = "CMD:RES -> WAIT";
+    queue_service_reply(full_cmd, reply, reply_dest);
+  } else if (cmd_name == "PUB") {
+    char reply[SVC_REPLY_MAX_LEN];
+    services_handle_pub(arg_str.c_str(), resolved_sender_hex.c_str(), now_ms,
+                        reply, sizeof(reply));
+    last_service_label = "CMD:PUB -> WAIT";
+    queue_service_reply(full_cmd, reply, reply_dest);
+  } else if (cmd_name == "GET") {
+    char reply[SVC_REPLY_MAX_LEN];
+    services_handle_get(arg_str.c_str(), now_ms, reply, sizeof(reply));
+    last_service_label = "CMD:GET -> WAIT";
+    queue_service_reply(full_cmd, reply, reply_dest);
+  } else if (cmd_name == "DROP") {
+    char reply[SVC_REPLY_MAX_LEN];
+    size_t sep = arg_str.find(':');
+    if (sep == std::string::npos) {
+      std::snprintf(reply, sizeof(reply), "DROP ERR | Formato invalido");
+    } else {
+      std::string drop_target = trim_copy(arg_str.substr(0, sep));
+      std::string drop_text = trim_copy(arg_str.substr(sep + 1));
+      services_handle_drop(drop_target.c_str(), drop_text.c_str(),
+                           resolved_sender_hex.c_str(), now_ms, reply,
+                           sizeof(reply));
+    }
+    last_service_label = "CMD:DROP -> WAIT";
+    queue_service_reply(full_cmd, reply, reply_dest);
+  } else if (cmd_name == "ALERT") {
+    std::string targets_raw = "all";
+    std::string alert_text;
+    size_t sep = arg_str.find(':');
+    if (sep != std::string::npos) {
+      targets_raw = trim_copy(arg_str.substr(0, sep));
+      alert_text = trim_copy(arg_str.substr(sep + 1));
+    } else {
+      alert_text = trim_copy(arg_str);
+    }
+
+    if (alert_text.empty()) {
+      queue_service_reply(full_cmd, "ALERT ERR | Texto vacio", reply_dest);
+      last_service_label = "CMD:ALERT -> ERR";
+    } else {
+      if (alert_text.size() > 160) {
+        alert_text.resize(160);
+      }
+      std::string alert_payload = "ALERTA: " + alert_text;
+      std::string targets_lower = to_lower_ascii(targets_raw);
+
+      constexpr size_t max_alert_targets = MAX_PENDING_REPLIES - 1;
+      RNS::Bytes resolved_targets[max_alert_targets];
+      size_t target_count = 0;
+
+      auto try_add_target = [&](const RNS::Bytes &cand) {
+        if (!cand || cand == reply_dest || target_count >= max_alert_targets) {
+          return;
+        }
+        if (!resolve_peer_identity(cand)) {
+          return;
+        }
+        for (size_t i = 0; i < target_count; ++i) {
+          if (resolved_targets[i] == cand) {
+            return;
+          }
+        }
+        resolved_targets[target_count++] = cand;
+      };
+
+      if (targets_lower == "all" || targets_lower.empty()) {
+        for (const auto &peer : known_peers) {
+          try_add_target(peer.destination_hash);
+        }
+      } else {
+        size_t pos = 0;
+        while (pos <= targets_raw.size()) {
+          size_t comma = targets_raw.find(',', pos);
+          std::string tok = trim_copy(
+              (comma == std::string::npos)
+                  ? targets_raw.substr(pos)
+                  : targets_raw.substr(pos, comma - pos));
+          if (!tok.empty()) {
+            RNS::Bytes cand_bytes;
+            if (parse_hex_hash_32(tok, cand_bytes)) {
+              try_add_target(cand_bytes);
+            } else {
+              char resolved_hex[SVC_HASH_HEX_LEN + 1];
+              bool ok = services_resolve_alias_hash(
+                  tok.c_str(), now_ms, resolved_hex, sizeof(resolved_hex));
+              if (!ok) {
+                ok = services_contact_resolve(tok.c_str(), resolved_hex,
+                                              sizeof(resolved_hex));
+              }
+              if (ok && parse_hex_hash_32(resolved_hex, cand_bytes)) {
+                try_add_target(cand_bytes);
+              } else {
+                Serial.printf("[ALERT] Destino no resuelto: '%s'\n",
+                              tok.c_str());
+              }
+            }
+          }
+          if (comma == std::string::npos) {
+            break;
+          }
+          pos = comma + 1;
+        }
+      }
+
+      // Prioridad en cola: primero las alertas a destinatarios, luego ALERT OK
+      for (size_t i = 0; i < target_count; ++i) {
+        queue_service_reply("ALERT", alert_payload, resolved_targets[i]);
+      }
+
+      char reply[SVC_REPLY_MAX_LEN];
+      std::snprintf(reply, sizeof(reply), "ALERT OK | Enviada a %u nodos",
+                    static_cast<unsigned>(target_count));
+      queue_service_reply(full_cmd, reply, reply_dest);
+
+      Serial.printf("[ALERT] Difundiendo a %u nodo(s) [targets=%s]: %s\n",
+                    static_cast<unsigned>(target_count), targets_raw.c_str(),
+                    alert_text.c_str());
+      display_ui_show_event("ALERTA DIFUNDIDA");
+      last_service_label = "CMD:ALERT -> WAIT";
+    }
   } else {
     Serial.printf("[SRV] Comando desconocido: %s\n", full_cmd.c_str());
     last_service_label = "CMD:? -> ERR";
@@ -662,6 +1080,190 @@ static void handle_serial_line(const std::string &raw_line) {
     std::string cmd =
         own_dest_hex_cache.empty() ? "CMD:HASH" : "CMD:HASH:" + own_dest_hex_cache;
     send_message_to_dest(cmd, active_dest, false);
+  } else if (line == "/health") {
+    std::string cmd = own_dest_hex_cache.empty()
+                          ? "CMD:HEALTH"
+                          : "CMD:HEALTH:" + own_dest_hex_cache;
+    send_message_to_dest(cmd, active_dest, false);
+  } else if (line == "/log" || line.rfind("/log ", 0) == 0) {
+    std::string lvl =
+        (line.size() > 5) ? to_lower_ascii(trim_copy(line.substr(5))) : "";
+    if (lvl == "info") {
+      RNS::loglevel(RNS::LOG_INFO);
+      Serial.println("[LOG] Nivel Reticulum -> INFO");
+    } else if (lvl == "debug") {
+      RNS::loglevel(RNS::LOG_DEBUG);
+      Serial.println("[LOG] Nivel Reticulum -> DEBUG");
+    } else {
+      Serial.printf("[LOG] Nivel actual: %s | Uso: /log info | /log debug\n",
+                    RNS::getLevelName(RNS::loglevel()));
+    }
+  } else if (line == "/services") {
+    services_print_status(millis());
+  } else if (line == "/contact" || line.rfind("/contact ", 0) == 0) {
+    std::string sub = (line.size() > 9) ? trim_copy(line.substr(9)) : "";
+    if (sub == "list") {
+      services_contact_print_list();
+    } else if (sub.rfind("add ", 0) == 0) {
+      std::string args = trim_copy(sub.substr(4));
+      size_t sp = args.find(' ');
+      if (sp == std::string::npos) {
+        Serial.println("[CLI] Uso: /contact add <nombre> <hash_32hex>");
+      } else {
+        std::string cname = trim_copy(args.substr(0, sp));
+        std::string chash = trim_copy(args.substr(sp + 1));
+        char msg[128];
+        services_contact_add(cname.c_str(), chash.c_str(), msg, sizeof(msg));
+        Serial.println(msg);
+      }
+    } else if (sub.rfind("del ", 0) == 0) {
+      std::string cname = trim_copy(sub.substr(4));
+      char msg[128];
+      services_contact_del(cname.c_str(), msg, sizeof(msg));
+      Serial.println(msg);
+    } else {
+      Serial.println("[CLI] Uso: /contact add <nombre> <hash_32hex> | "
+                     "/contact del <nombre> | /contact list");
+    }
+  } else if (line == "/reg" || line.rfind("/reg ", 0) == 0) {
+    std::string alias = (line.size() > 5) ? trim_copy(line.substr(5)) : "";
+    char norm_alias[SVC_ALIAS_MAX_LEN + 1];
+    if (alias.empty()) {
+      Serial.println("[CLI] Uso: /reg <alias>");
+    } else if (!services_normalize_alias(alias.c_str(), norm_alias,
+                                         sizeof(norm_alias))) {
+      Serial.println("[CLI] Alias invalido (1..20 chars: a-z, 0-9, -, .)");
+    } else if (!my_identity || own_dest_hex_cache.empty()) {
+      Serial.println("[CLI] Identidad o destino propio aun no inicializados.");
+    } else {
+      std::string own_lower = to_lower_ascii(own_dest_hex_cache);
+      std::string canonical =
+          "REG:" + std::string(norm_alias) + ":" + own_lower;
+      try {
+        RNS::Bytes sig = my_identity.sign(RNS::Bytes(canonical));
+        std::string cmd = "CMD:REG:" + std::string(norm_alias) + ":" +
+                          own_lower + ":" + to_lower_ascii(sig.toHex());
+        send_message_to_dest(cmd, active_dest, false);
+      } catch (const std::exception &e) {
+        Serial.printf("[CLI] Error firmando CMD:REG: %s\n", e.what());
+      }
+    }
+  } else if (line == "/resolve" || line.rfind("/resolve ", 0) == 0) {
+    std::string arg = (line.size() > 9) ? trim_copy(line.substr(9)) : "";
+    if (arg.empty()) {
+      Serial.println("[CLI] Uso: /resolve <alias_o_hash_32hex>");
+    } else {
+      std::string cmd = "CMD:RESOLVE:" + arg;
+      if (!own_dest_hex_cache.empty()) {
+        cmd += ":" + own_dest_hex_cache;
+      }
+      send_message_to_dest(cmd, active_dest, false);
+    }
+  } else if (line == "/pub" || line.rfind("/pub ", 0) == 0) {
+    std::string expr = (line.size() > 5) ? trim_copy(line.substr(5)) : "";
+    if (expr.empty() || expr.find('=') == std::string::npos) {
+      Serial.println("[CLI] Uso: /pub <clave>=<valor>");
+    } else {
+      std::string cmd = "CMD:PUB:" + expr;
+      if (!own_dest_hex_cache.empty()) {
+        cmd += ":" + own_dest_hex_cache;
+      }
+      send_message_to_dest(cmd, active_dest, false);
+    }
+  } else if (line == "/get" || line.rfind("/get ", 0) == 0) {
+    std::string key = (line.size() > 5) ? trim_copy(line.substr(5)) : "";
+    if (key.empty()) {
+      Serial.println("[CLI] Uso: /get <clave>");
+    } else {
+      std::string cmd = "CMD:GET:" + key;
+      if (!own_dest_hex_cache.empty()) {
+        cmd += ":" + own_dest_hex_cache;
+      }
+      send_message_to_dest(cmd, active_dest, false);
+    }
+  } else if (line == "/drop" || line.rfind("/drop ", 0) == 0) {
+    std::string rest_drop = (line.size() > 6) ? trim_copy(line.substr(6)) : "";
+    size_t sp = rest_drop.find(' ');
+    if (sp == std::string::npos) {
+      Serial.println("[CLI] Uso: /drop <dest_o_alias> <texto>");
+    } else {
+      std::string dst = trim_copy(rest_drop.substr(0, sp));
+      std::string msg = trim_copy(rest_drop.substr(sp + 1));
+      if (dst.empty() || msg.empty()) {
+        Serial.println("[CLI] Uso: /drop <dest_o_alias> <texto>");
+      } else {
+        std::string cmd = "CMD:DROP:" + dst + ":" + msg;
+        if (!own_dest_hex_cache.empty()) {
+          cmd += ":" + own_dest_hex_cache;
+        }
+        send_message_to_dest(cmd, active_dest, false);
+      }
+    }
+  } else if (line == "/alert" || line.rfind("/alert ", 0) == 0) {
+    std::string rest_alert =
+        (line.size() > 7) ? trim_copy(line.substr(7)) : "";
+    if (rest_alert.empty()) {
+      Serial.println("[CLI] Uso: /alert all <texto> | "
+                     "/alert <dest1,dest2,...> <texto>");
+    } else {
+      size_t sp = rest_alert.find(' ');
+      std::string targets_out = "all";
+      std::string text_out = rest_alert;
+
+      if (sp != std::string::npos) {
+        std::string first_tok = trim_copy(rest_alert.substr(0, sp));
+        std::string after_sp = trim_copy(rest_alert.substr(sp + 1));
+        std::string first_lower = to_lower_ascii(first_tok);
+        char tmp_hash[SVC_HASH_HEX_LEN + 1];
+
+        if (first_lower == "all" && !after_sp.empty()) {
+          targets_out = "all";
+          text_out = after_sp;
+        } else if (!after_sp.empty() &&
+                   (first_tok.find(',') != std::string::npos ||
+                    is_hex_hash_32(first_tok) ||
+                    services_contact_resolve(first_tok.c_str(), tmp_hash,
+                                             sizeof(tmp_hash)) ||
+                    services_resolve_alias_hash(first_tok.c_str(), millis(),
+                                                tmp_hash, sizeof(tmp_hash)))) {
+          // Expandir petnames locales a hash de 32 hex; dejar aliases remotos intactos
+          std::string expanded;
+          size_t pos = 0;
+          while (pos <= first_tok.size()) {
+            size_t comma = first_tok.find(',', pos);
+            std::string tok = trim_copy(
+                (comma == std::string::npos)
+                    ? first_tok.substr(pos)
+                    : first_tok.substr(pos, comma - pos));
+            if (!tok.empty()) {
+              if (!expanded.empty()) {
+                expanded += ",";
+              }
+              if (services_contact_resolve(tok.c_str(), tmp_hash,
+                                           sizeof(tmp_hash))) {
+                expanded += tmp_hash;
+              } else {
+                expanded += tok;
+              }
+            }
+            if (comma == std::string::npos) {
+              break;
+            }
+            pos = comma + 1;
+          }
+          if (!expanded.empty()) {
+            targets_out = expanded;
+            text_out = after_sp;
+          }
+        }
+      }
+
+      std::string cmd = "CMD:ALERT:" + targets_out + ":" + text_out;
+      if (!own_dest_hex_cache.empty()) {
+        cmd += ":" + own_dest_hex_cache;
+      }
+      send_message_to_dest(cmd, active_dest, false);
+    }
   } else {
     send_message_to_dest(line, active_dest, false);
   }
@@ -746,7 +1348,11 @@ void reticulum_setup() {
     print_status();
     sync_display_telemetry(false);
     Serial.println("Comandos Serial: /status | /announce | /ping | /info | "
-                   "/hash | <texto>");
+                   "/hash | /health | /log info|debug | /services | "
+                   "/contact add|del|list | /reg <alias> | "
+                   "/resolve <alias|hash> | /pub <k>=<v> | /get <k> | "
+                   "/drop <dst> <txt> | /alert all <txt> | "
+                   "/alert <dst1,dst2> <txt> | <texto>");
     Serial.flush();
   } catch (const std::exception &e) {
     ERRORF("!!! Excepcion en reticulum_setup: %s", e.what());
@@ -784,6 +1390,9 @@ void setup() {
   Serial.println("[BOOT 1/6] Serial + ADC configurados");
   Serial.flush();
 
+  // Inicializar tablas estáticas de servicios de infraestructura
+  services_init();
+
   // Inicializar OLED SSD1306 + LVGL antes de arrancar LoRa/Reticulum
   Serial.println("[BOOT 2/6] Iniciando display_ui_init()...");
   Serial.flush();
@@ -813,11 +1422,12 @@ void loop() {
 
   uint32_t now = millis();
 
-  // 3. Caducidad periódica de vecinos inactivos (> 15 min) cada 30 s
+  // 3. Caducidad periódica de vecinos inactivos (> 15 min) y servicios cada 30 s
   if (static_cast<int32_t>(now - last_peer_prune_ms) >=
       static_cast<int32_t>(PEER_PRUNE_INTERVAL_MS)) {
     last_peer_prune_ms = now;
     prune_expired_peers();
+    services_prune_expired(now);
   }
 
   // 4. Anuncio automático de respaldo cada 60 s si aún no hay vecinos

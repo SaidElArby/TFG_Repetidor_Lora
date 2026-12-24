@@ -45,20 +45,20 @@
 #define RADIO_BUSY_PIN 13
 
 #elif defined(BOARD_HELTEC_V4)
-// Heltec WiFi LoRa 32 V4 — ESP32-S3R2 + SX1262 + external FEM (GC1109 /
-// KCT8103L) LoRa SPI/control pins are identical to V3; FEM adds 3 extra GPIOs
-#define RADIO_SCLK_PIN 9
-#define RADIO_MISO_PIN 11
-#define RADIO_MOSI_PIN 10
-#define RADIO_CS_PIN 8
-#define RADIO_DIO1_PIN 14 // IRQ
-#define RADIO_RST_PIN 12
-#define RADIO_BUSY_PIN 13
+// Heltec WiFi LoRa 32 V4 — ESP32-S3R2 + SX1262 + external FEM (GC1109)
+// Pines centralizados en include/config.h
+#define RADIO_SCLK_PIN CFG_RADIO_SCLK_PIN
+#define RADIO_MISO_PIN CFG_RADIO_MISO_PIN
+#define RADIO_MOSI_PIN CFG_RADIO_MOSI_PIN
+#define RADIO_CS_PIN CFG_RADIO_CS_PIN
+#define RADIO_DIO1_PIN CFG_RADIO_DIO1_PIN // IRQ
+#define RADIO_RST_PIN CFG_RADIO_RST_PIN
+#define RADIO_BUSY_PIN CFG_RADIO_BUSY_PIN
 // FEM (GC1109) control — required for antenna path; verified against RNode
 // firmware
-#define RADIO_VFEM_EN 7  // LORA_PA_PWR_EN: FEM power rail (active HIGH)
-#define RADIO_FEM_CE 2   // LORA_PA_CSD:    FEM chip enable (active HIGH)
-#define RADIO_PA_MODE 46 // LORA_PA_CPS:    FEM PA mode (active HIGH)
+#define RADIO_VFEM_EN CFG_RADIO_VFEM_EN_PIN // LORA_PA_PWR_EN: FEM rail (HIGH)
+#define RADIO_FEM_CE CFG_RADIO_FEM_CE_PIN   // LORA_PA_CSD:    FEM enable (HIGH)
+#define RADIO_PA_MODE CFG_RADIO_PA_MODE_PIN // LORA_PA_CPS:    PA mode (HIGH)
 
 #endif
 
@@ -186,13 +186,13 @@ bool LoRaInterface::start() {
                        RADIO_BUSY_PIN, SPI);
   SX1262 *chip = new SX1262(_module);
   _radio = chip;
-  int state =
-      chip->begin(frequency, bandwidth, spreading, coding,
-                  RADIOLIB_SX126X_SYNC_WORD_PRIVATE, power, 20, 1.8, false);
+  int state = chip->begin(frequency, bandwidth, spreading, coding,
+                          RADIOLIB_SX126X_SYNC_WORD_PRIVATE, power,
+                          CFG_LORA_PREAMBLE_LEN, CFG_LORA_TCXO_V, false);
   if (state == RADIOLIB_ERR_NONE) {
     state = chip->setDio2AsRfSwitch(true);
     if (state == RADIOLIB_ERR_NONE) {
-      state = chip->setCurrentLimit(140.0);
+      state = chip->setCurrentLimit(CFG_LORA_OCP_MA);
     }
     if (state == RADIOLIB_ERR_NONE) {
       state = chip->setOutputPower(power);
@@ -399,7 +399,8 @@ void LoRaInterface::loop() {
 
       int rx_state = _radio->startReceive();
       if (rx_state != RADIOLIB_ERR_NONE) {
-        ERRORF("LoRaInterface: startReceive after TX failed, code %d", rx_state);
+        ERRORF("LoRaInterface: startReceive after TX failed, code %d",
+               rx_state);
       }
 #endif
       TRACE("LoRaInterface: sent bytes");

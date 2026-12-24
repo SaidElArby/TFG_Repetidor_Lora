@@ -1,4 +1,5 @@
 #include "display_ui.h"
+#include "config.h"
 
 #include <Arduino.h>
 #include <U8g2lib.h>
@@ -9,27 +10,27 @@
 
 // ---------------------------------------------------------------------------
 // Pines OLED SSD1306 128x64 I2C y botón PRG — Heltec WiFi LoRa 32 V4
-// Verificados en pins_arduino.h de la placa:
-//   Vext = 36 (activo LOW), SDA_OLED = 17, SCL_OLED = 18, RST_OLED = 21
+// Centralizados en include/config.h
 // ---------------------------------------------------------------------------
-static constexpr uint8_t OLED_VEXT_PIN = 36;
-static constexpr uint8_t OLED_SDA_PIN = 17;
-static constexpr uint8_t OLED_SCL_PIN = 18;
-static constexpr uint8_t OLED_RST_PIN = 21;
-static constexpr uint8_t PRG_BTN_PIN = 0;
+static constexpr uint8_t OLED_VEXT_PIN = CFG_OLED_VEXT_PIN;
+static constexpr uint8_t OLED_SDA_PIN = CFG_OLED_SDA_PIN;
+static constexpr uint8_t OLED_SCL_PIN = CFG_OLED_SCL_PIN;
+static constexpr uint8_t OLED_RST_PIN = CFG_OLED_RST_PIN;
+static constexpr uint8_t PRG_BTN_PIN = CFG_PRG_BTN_PIN;
 
-static constexpr uint16_t OLED_WIDTH = 128;
-static constexpr uint16_t OLED_HEIGHT = 64;
+static constexpr uint16_t OLED_WIDTH = CFG_OLED_WIDTH;
+static constexpr uint16_t OLED_HEIGHT = CFG_OLED_HEIGHT;
 
-static constexpr uint32_t UI_REFRESH_INTERVAL_MS = 25;
-static constexpr uint32_t VIEW_ROTATE_INTERVAL_MS = 4000;
-static constexpr uint32_t OVERLAY_DURATION_MS = 2000;
-static constexpr uint32_t BTN_DEBOUNCE_MS = 200;
+static constexpr uint32_t UI_REFRESH_INTERVAL_MS = CFG_UI_REFRESH_INTERVAL_MS;
+static constexpr uint32_t VIEW_ROTATE_INTERVAL_MS = CFG_VIEW_ROTATE_INTERVAL_MS;
+static constexpr uint32_t OVERLAY_DURATION_MS = CFG_OVERLAY_DURATION_MS;
+static constexpr uint32_t BTN_DEBOUNCE_MS = CFG_BTN_DEBOUNCE_MS;
 
-static constexpr float OLED_POWER_SAVE_LOW_V = 3.40f;
-static constexpr float OLED_POWER_SAVE_HYST_V = 3.48f;
-static constexpr float OLED_VBAT_VALID_MIN_V = 2.50f;
-static constexpr uint8_t OLED_LOW_BAT_STREAK_LIMIT = 5;
+static constexpr float OLED_POWER_SAVE_LOW_V = CFG_OLED_POWER_SAVE_LOW_V;
+static constexpr float OLED_POWER_SAVE_HYST_V = CFG_OLED_POWER_SAVE_HYST_V;
+static constexpr float OLED_VBAT_VALID_MIN_V = CFG_OLED_VBAT_VALID_MIN_V;
+static constexpr uint8_t OLED_LOW_BAT_STREAK_LIMIT =
+    CFG_OLED_LOW_BAT_STREAK_LIMIT;
 
 static U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, OLED_RST_PIN);
 
